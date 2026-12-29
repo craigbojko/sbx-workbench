@@ -1,0 +1,38 @@
+# Read-only identity for sandboxed agents. Remove with: kubectl delete -f this-file
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: sbx-readonly, namespace: default}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: sbx-readonly-token
+  namespace: default
+  annotations: {kubernetes.io/service-account.name: sbx-readonly}
+type: kubernetes.io/service-account-token
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: sbx-readonly-cluster}
+rules:
+  - apiGroups: [""]
+    resources: [nodes, namespaces, persistentvolumes]
+    verbs: [get, list, watch]
+  - apiGroups: [storage.k8s.io]
+    resources: [storageclasses]
+    verbs: [get, list, watch]
+  - apiGroups: [metrics.k8s.io]
+    resources: [nodes, pods]
+    verbs: [get, list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: sbx-readonly-view}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: view}
+subjects: [{kind: ServiceAccount, name: sbx-readonly, namespace: default}]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: sbx-readonly-cluster}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: sbx-readonly-cluster}
+subjects: [{kind: ServiceAccount, name: sbx-readonly, namespace: default}]

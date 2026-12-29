@@ -1,0 +1,25 @@
+# The sandboxes' ~/.claude: transcripts, memory, plugins, credential placeholders.
+# Agent-written, so treat as untrusted and never commit.
+/claude-sbx*/
+
+# Per-machine folder settings
+/config.sh
+
+# Sync state and backups of host config files.
+/.state/
+
+# Secrets that might get dropped here by mistake.
+*.kubeconfig
+*.env
+.env*
+*.pem
+*.key
+.credentials.json
+
+# Noise
+.DS_Store
+__pycache__/
+*.pyc
+*.bak*
+.sync/
+*.!sync

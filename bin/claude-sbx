@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+# claude-sbx: Claude Code in a Docker Sandbox with its own persistent config.
+#
+#   claude-sbx [workspace] [-n NAME] [-a] [-- claude args...]
+#   claude-sbx sync [--apply]      reconcile host <-> sandbox config (dry run by default)
+#
+#   SBX_MCP    comma-separated `sbx mcp` server names (default: MCP_DOCKER,kubernetes-ro)
+#   -n, --name NAME    sandbox name (default: cc-<workspace dirname>; or SBX_NAME).
+#                      With an existing name, the workspace can be left out.
+#   SBX_HOST_CONFIG    native config dir to sync with (or config.sh; see lib/config.sh)
+#   SBX_CONFIG_DIR     sandboxes' config dir (default: <repo>/claude-sbx)
+#   SBX_MEM=0  don't connect the sandbox to the host claude-mem worker
+#   -a, --attach       open Claude after setup (default: set up and exit;
+#                      claude args after -- also attach)
+#
+# Layout: the sandbox config dir is the sandbox's ~/.claude (read/write inside the sandbox).
+# Never point native claude at it: anything in it may have been written by an agent.
+# Mounts and the MCP set are fixed at creation; `sbx rm <name>` to change them.
+set -euo pipefail
+
+BIN=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
+WB=$(dirname "$BIN")
+source "$WB/lib/config.sh"
+source "$WB/lib/memory.sh"
+
+if [[ ${1:-} == -h || ${1:-} == --help ]]; then
+  sed -n '2,/^set -/{/^#/s/^# \{0,1\}//p;}' "${BASH_SOURCE[0]}"
+  exit 0
+fi
+
+resolve_config || exit 1
+resolve_state
+SYNC=(python3 -I "$WB/lib/sync.py" --host "$HOST_CFG" --shared "$SHARED" --state "$STATE")
+
+if [[ ${1:-} == sync ]]; then shift; exec "${SYNC[@]}" "$@"; fi
+
+WS=
+NAME=${SBX_NAME:-}
+ATTACH=
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    -n|--name) [[ $# -gt 1 ]] || { echo "claude-sbx: $1 needs a value" >&2; exit 1; }; NAME=$2; shift 2 ;;
+    --name=*) NAME=${1#*=}; shift ;;
+    -a|--attach) ATTACH=1; shift ;;
+    --) shift; break ;;
+    -*) echo "claude-sbx: unknown option $1 (claude's own options go after --)" >&2; exit 1 ;;
+    *) [[ -z $WS ]] || { echo "claude-sbx: only one workspace" >&2; exit 1; }; WS=$1; shift ;;
+  esac
+done
+if [[ -n $NAME && ! $NAME =~ ^[A-Za-z0-9][A-Za-z0-9.-]{1,62}$ ]]; then
+  echo "claude-sbx: invalid name '$NAME' (letters, numbers, hyphens, periods)" >&2; exit 1
+fi
+
+# Mounts of an existing sandbox are fixed, so read them rather than assume.
+mounted=
+if [[ -n $NAME ]] && sbx ls -q | grep -qxF "$NAME"; then
+  mounted=$(sbx inspect "$NAME" | sed -n 's/^ *Workspace: *//p')
+  [[ -n $WS ]] || WS=${mounted%%, *}
+fi
+WS=${WS:-$PWD}
+WS=$(cd "$WS" && pwd)
+WS_REAL=$(cd "$WS" && pwd -P)
+
+# The sandbox must not be able to write the scripts you run, the sync state,
+# or the native config.
+case "$WB/" in "$WS_REAL"/*) echo "claude-sbx: refusing workspace $WS: it contains $WB" >&2; exit 1 ;; esac
+case "$WS_REAL/" in "$WB"/*) echo "claude-sbx: refusing workspace inside $WB" >&2; exit 1 ;; esac
+case "$HOST_CFG/" in "$WS_REAL"/*) echo "claude-sbx: refusing workspace $WS: it contains $HOST_CFG" >&2; exit 1 ;; esac
+
+NAME=${NAME:-cc-$(basename "$WS" | tr -c 'A-Za-z0-9\n' '-' | sed 's/^-*//;s/-*$//')}
+if sbx ls -q | grep -qxF "$NAME"; then
+  mounted=$(sbx inspect "$NAME" | sed -n 's/^ *Workspace: *//p')
+  if [[ $mounted != "$WS, $SHARED" ]]; then
+    echo "claude-sbx: sandbox '$NAME' exists with other mounts ($mounted)." >&2
+    echo "  Pick another --name, or remove it: sbx rm $NAME" >&2
+    exit 1
+  fi
+fi
+SLUG=$(printf '%s' "$WS" | tr -c 'A-Za-z0-9' '-')
+
+# Creates the snapshot on first use, then pulls host-side changes.
+"${SYNC[@]}" --pull --slug="$SLUG"
+
+# Copy the host's status line script into the shared config. The sandbox can
+# write there, so replace the file rather than writing through a planted link.
+python3 -I - "$HOST_CFG/settings.json" "$SHARED/statusline.sh" <<'PY'
+import json, os, shlex, sys, tempfile
+try:
+    cmd = shlex.split(json.load(open(sys.argv[1]))["statusLine"]["command"])
+    data = open(os.path.expanduser(cmd[-1]), "rb").read()
+except (OSError, ValueError, KeyError, IndexError):
+    sys.exit(0)
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(sys.argv[2]))
+with os.fdopen(fd, "wb") as f:
+    f.write(data)
+os.replace(tmp, sys.argv[2])
+PY
+
+if ! sbx ls -q | grep -qxF "$NAME"; then
+  # By default, attach whichever of these init.sh registered on this machine.
+  MCP=${SBX_MCP:-$(sbx mcp ls | awk '$1 == "MCP_DOCKER" || $1 == "kubernetes-ro" {print $1}' | paste -sd, -)}
+  sbx create --name "$NAME" --skills off --static-mcp "${MCP:-none}" claude "$WS" "$SHARED"
+fi
+
+MEM=0
+if mem_enabled; then
+  MEM=1
+  mem_allow "$NAME"
+  mem_configure "$NAME"
+fi
+
+# Where the host's plugin marketplaces live (remote sources only; the sandbox
+# can't see local directories).
+MARKETS=$(python3 -I -c 'import json,sys
+try: d=json.load(open(sys.argv[1]))
+except (OSError, ValueError): d={}
+s={n:v.get("source",{}) for n,v in d.items()}
+print(json.dumps({n:x.get("repo") or x.get("url") for n,x in s.items() if x.get("source") in ("github","git")}))' \
+  "$HOST_CFG/plugins/known_marketplaces.json")
+
+sbx exec -i "$NAME" -- env SHARED="$SHARED" MEM="$MEM" MARKETS="$MARKETS" bash -s < "$WB/lib/provision.sh"
+
+# claude arguments only make sense with a session, so they imply --attach.
+if [[ -z $ATTACH && $# -eq 0 ]]; then
+  echo "claude-sbx: $NAME is ready. Open it with: sbx run --name $NAME (or the sbx TUI)" >&2
+  exit 0
+fi
+echo "claude-sbx: opening Claude in $NAME (stays attached until you exit)" >&2
+if [[ $# -gt 0 ]]; then exec sbx run --name "$NAME" -- "$@"; fi
+exec sbx run --name "$NAME"
