@@ -165,6 +165,58 @@ Remove it with `kubectl delete -f lib/k8s-readonly.yaml`.
 Add another with `sbx mcp add <name> --command <program> --args <a,b>`, then
 create a sandbox with `SBX_MCP=MCP_DOCKER,<name>`.
 
+### Google Workspace (Gmail, Drive, Docs, Sheets)
+
+Google's own remote servers, added to `sbx` once per machine. Both launchers can use them.
+
+**In one Google Cloud project:**
+
+1. Enable each API **and** its MCP API: `gmail`, `drive`, `docs`, `sheets`, plus
+   `gmailmcp`, `drivemcp`, `docsmcp`, `sheetsmcp` (all `.googleapis.com`).
+2. Set up the consent screen with the scopes below. If it's "External", add yourself
+   as a test user.
+3. Create an OAuth client of type **Desktop app**, with "AI-powered agent" ticked.
+
+**On the Mac**, one secret and one registration per server:
+
+```bash
+CLIENT_ID=<client-id>.apps.googleusercontent.com
+G=https://www.googleapis.com/auth
+
+add() {  # name, google host, scope
+  sbx secret set "mcp:$1:client_secret"     # prompts; do this before `mcp add`
+  sbx mcp add "$1" --url "https://$2.googleapis.com/mcp/v1self" \
+    --client-id "$CLIENT_ID" \
+    --oauth-authorization-server https://accounts.google.com/.well-known/openid-configuration \
+    --scope "$G/$3"
+}
+add gmail   gmailmcp  gmail.readonly
+add gdrive  drivemcp  drive.file
+add gdocs   docsmcp   drive.file
+add gsheets sheetsmcp drive.file
+```
+
+- **`--oauth-authorization-server` is needed.** Google answers the first request
+  without a sign-in challenge, so `sbx` otherwise reports that no OAuth is required.
+- **Warnings** about `resource` and unadvertised scopes are expected.
+- **`client_secret is missing`:** check `sbx secret ls | grep mcp:` lists that server.
+- **`v1self`** leaves out Gmail's send tools and Drive's sharing tool.
+- **`drive.file`** limits the agent to files it created. Editing through Docs and
+  Sheets under this scope is untested; reading other files needs `drive.readonly`.
+
+**Attach** them to a sandbox. They aren't on by default:
+
+```bash
+SBX_MCP=gmail,gdrive opencode-sbx <folder> -n <name>   # a new sandbox
+sbx mcp load gdocs --sandbox <name>                    # an existing one
+sbx mcp unload MCP_DOCKER --sandbox <name>
+sbx inspect <name> | grep "MCP servers"
+```
+
+**Risk:** the gateway makes these calls from the Mac, so sandbox network rules don't
+limit them. Email is text written by strangers: don't combine Gmail with sensitive
+files and tools that can send data out, such as `MCP_DOCKER`.
+
 ## claude-mem
 
 Sandboxes use the host's worker, so there's one memory database. This needs an
