@@ -5,17 +5,18 @@
 #   ./init.sh --apply          PATH and the Docker MCP gateway
 #   ./init.sh --apply --k8s    also the read-only Kubernetes MCP (current kubectl context)
 #   ./init.sh --apply --memory also claude-mem access (adds a token, restarts the worker)
+#   ./init.sh --apply --inference  also store the local model API key, for opencode-sbx
 #   ./init.sh --apply --all    everything
 #
 # Folders (saved to config.sh, this machine only):
 #   --config DIR           your native .claude dir
 #   --sandbox-config DIR   the sandboxes' .claude dir (default: ./claude-sbx)
 #
-# Without --apply, add --k8s, --memory or --all to preview those choices.
+# Without --apply, add --k8s, --memory, --inference or --all to preview those choices.
 set -euo pipefail
 
 WB=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
-K8S= MEMORY= APPLY= NEW_HOST= NEW_SBX=
+K8S= MEMORY= INFERENCE= APPLY= NEW_HOST= NEW_SBX=
 abs() { case $1 in /*) echo "$1" ;; "~"*) echo "$HOME${1#\~}" ;; *) echo "$PWD/$1" ;; esac; }
 while [[ $# -gt 0 ]]; do
   a=$1; shift
@@ -27,7 +28,8 @@ while [[ $# -gt 0 ]]; do
     --apply) APPLY=1 ;;
     --k8s) K8S=1 ;;
     --memory) MEMORY=1 ;;
-    --all) K8S=1 MEMORY=1 ;;
+    --inference) INFERENCE=1 ;;
+    --all) K8S=1 MEMORY=1 INFERENCE=1 ;;
     -h|--help) sed -n '2,/^set -/{/^#/s/^# \{0,1\}//p;}' "${BASH_SOURCE[0]}"; exit 0 ;;
     *) echo "unknown option $a (see --help)" >&2; exit 1 ;;
   esac
@@ -90,7 +92,7 @@ if [[ -n $NEW_HOST$NEW_SBX ]]; then
 fi
 
 echo "PATH"
-[[ -z $APPLY ]] || chmod +x "$WB/bin/claude-sbx"
+[[ -z $APPLY ]] || chmod +x "$WB/bin/claude-sbx" "$WB/bin/opencode-sbx"
 case ${SHELL:-} in */bash) rc=$HOME/.bashrc ;; *) rc=$HOME/.zshrc ;; esac
 if grep -qF "${WB#"$HOME"/}/bin" "$rc" 2>/dev/null; then
   ok "already in $rc"
@@ -217,6 +219,23 @@ PY
   fi
 fi
 
+echo "Local inference (opencode-sbx)"
+source "$WB/lib/inference.sh"
+if [[ -z $INFERENCE ]]; then
+  echo "  skip  not selected (--inference): stores the model API key in sbx's secret store"
+elif llm_secret_stored; then
+  ok "API key stored for $LLM_HOST"
+elif [[ -z $APPLY ]]; then
+  todo "read the API key from the model host over SSH and store it in sbx for $LLM_HOST"
+  why "sbx's proxy adds it to requests to that host only; sandboxes never see it"
+else
+  key=$(eval "$LLM_KEY_CMD") && [[ -n $key ]] || die "couldn't read the key (set SBX_LLM_KEY_CMD)"
+  printf '%s' "$key" | sbx secret set-custom --host "$LLM_HOST" --env LOCAL_LLM_API_KEY \
+    --header Authorization --placeholder "$LLM_PLACEHOLDER" --value-stdin >/dev/null
+  unset key
+  done_ "stored the API key for $LLM_HOST (restart running sandboxes to pick it up)"
+fi
+
 echo
 if [[ -n $APPLY ]]; then
   echo "Ready. Next: claude-sbx <folder> -n <name>"
@@ -227,5 +246,6 @@ else
   [[ -z $NEW_SBX ]] || opts+=" --sandbox-config $(printf %q "$NEW_SBX")"
   [[ -z $K8S ]] || opts+=" --k8s"
   [[ -z $MEMORY ]] || opts+=" --memory"
+  [[ -z $INFERENCE ]] || opts+=" --inference"
   echo "Nothing changed. To apply: ./init.sh --apply$opts"
 fi

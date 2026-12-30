@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+# opencode-sbx: OpenCode in a Docker Sandbox, using the local model API.
+#
+#   opencode-sbx [workspace] [-n NAME] [-a] [-- opencode args...]
+#   opencode-sbx sync [--apply]    reconcile host <-> sandbox config (dry run by default)
+#
+#   -n, --name NAME    sandbox name (default: oc-<workspace dirname>; or SBX_NAME).
+#                      With an existing name, the workspace can be left out.
+#   -a, --attach       open OpenCode after setup (default: set up and exit;
+#                      opencode args after -- also attach)
+#   SBX_MCP            comma-separated `sbx mcp` server names for a new sandbox
+#                      (default: MCP_DOCKER,kubernetes-ro, if registered)
+#   SBX_HOST_CONFIG       your Claude config dir, to sync from (see lib/config.sh)
+#   SBX_OC_CONFIG_DIR     the OpenCode sandboxes' config dir (default: <repo>/opencode-sbx)
+#   SBX_LLM_HOST, SBX_LLM_MODEL, SBX_LLM_CONTEXT    see lib/inference.sh
+#
+# Store the API key once first: ./init.sh --apply --inference
+# Mounts and the MCP set are fixed at creation; `sbx rm <name>` to change them.
+set -euo pipefail
+
+BIN=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
+WB=$(dirname "$BIN")
+source "$WB/lib/config.sh"
+source "$WB/lib/inference.sh"
+
+if [[ ${1:-} == -h || ${1:-} == --help ]]; then
+  sed -n '2,/^set -/{/^#/s/^# \{0,1\}//p;}' "${BASH_SOURCE[0]}"
+  exit 0
+fi
+
+# A config folder of its own, apart from the Claude sandboxes', with its own sync history.
+SBX_CONFIG_DIR=${SBX_OC_CONFIG_DIR:-$WB/opencode-sbx}
+SHARED=$SBX_CONFIG_DIR
+resolve_config || exit 1
+resolve_state
+STATE=$WB/.state/opencode-$(printf '%s' "$HOST_CFG|$SHARED" | cksum | cut -d' ' -f1)
+mkdir -p "$STATE"
+export SBX_PROG=opencode-sbx
+SYNC=(python3 -I "$WB/lib/sync.py" --host "$HOST_CFG" --shared "$SHARED" --state "$STATE")
+if [[ ${1:-} == sync ]]; then shift; exec "${SYNC[@]}" "$@"; fi
+
+WS=
+NAME=${SBX_NAME:-}
+ATTACH=
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    -n|--name) [[ $# -gt 1 ]] || { echo "opencode-sbx: $1 needs a value" >&2; exit 1; }; NAME=$2; shift 2 ;;
+    --name=*) NAME=${1#*=}; shift ;;
+    -a|--attach) ATTACH=1; shift ;;
+    --) shift; break ;;
+    -*) echo "opencode-sbx: unknown option $1 (opencode's own options go after --)" >&2; exit 1 ;;
+    *) [[ -z $WS ]] || { echo "opencode-sbx: only one workspace" >&2; exit 1; }; WS=$1; shift ;;
+  esac
+done
+if [[ -n $NAME && ! $NAME =~ ^[A-Za-z0-9][A-Za-z0-9.-]{1,62}$ ]]; then
+  echo "opencode-sbx: invalid name '$NAME' (letters, numbers, hyphens, periods)" >&2; exit 1
+fi
+llm_secret_stored || { echo "opencode-sbx: no API key stored yet. Run: $WB/init.sh --apply --inference" >&2; exit 1; }
+
+exists() { sbx ls -q | grep -qxF "$1"; }
+mounts_of() { sbx inspect "$1" | sed -n 's/^ *Workspace: *//p'; }
+
+if [[ -n $NAME && -z $WS ]] && exists "$NAME"; then WS=$(mounts_of "$NAME"); WS=${WS%%, *}; fi
+WS=$(cd "${WS:-$PWD}" && pwd)
+WS_REAL=$(cd "$WS" && pwd -P)
+# The sandbox must not be able to write the scripts you run.
+case "$WB/" in "$WS_REAL"/*) echo "opencode-sbx: refusing workspace $WS: it contains $WB" >&2; exit 1 ;; esac
+case "$WS_REAL/" in "$WB"/*) echo "opencode-sbx: refusing workspace inside $WB" >&2; exit 1 ;; esac
+case "$HOST_CFG/" in "$WS_REAL"/*) echo "opencode-sbx: refusing workspace $WS: it contains $HOST_CFG" >&2; exit 1 ;; esac
+
+NAME=${NAME:-oc-$(basename "$WS" | tr -c 'A-Za-z0-9\n' '-' | sed 's/^-*//;s/-*$//')}
+# Creates the snapshot on first use, then pulls host-side changes.
+"${SYNC[@]}" --pull
+
+if exists "$NAME"; then
+  if [[ $(mounts_of "$NAME") != "$WS, $SHARED" ]]; then
+    echo "opencode-sbx: sandbox '$NAME' exists with other mounts ($(mounts_of "$NAME"))." >&2
+    echo "  Pick another --name, or remove it: sbx rm $NAME" >&2
+    exit 1
+  fi
+else
+  MCP=${SBX_MCP:-$(sbx mcp ls | awk '$1 == "MCP_DOCKER" || $1 == "kubernetes-ro" {print $1}' | paste -sd, -)}
+  sbx create --name "$NAME" --skills off --static-mcp "${MCP:-none}" opencode "$WS" "$SHARED"
+fi
+
+sbx policy allow network --sandbox "$NAME" "$LLM_HOST:443" >/dev/null
+sbx exec -i "$NAME" -- env SHARED="$SHARED" NAME="$NAME" bash -s < "$WB/lib/provision-opencode.sh"
+
+# Skills and output styles from your Claude Code plugins, replaced each run. They have their
+# own folder so that `sync` doesn't offer them back to the host.
+python3 -I "$WB/lib/plugin-bundle.py" "$HOST_CFG" |
+  sbx exec -i "$NAME" -- sh -c 'd=$HOME/.sbx/shared; rm -rf "$d/plugin-skills"; mkdir -p "$d/plugin-skills"
+    tar -x -C "$d" -f - --no-same-owner'
+
+box_home=$(sbx exec "$NAME" -- sh -c 'printf %s "$HOME"')
+config=$(sbx exec "$NAME" -- sh -c 'cat "$HOME/.sbx/shared/opencode.json" 2>/dev/null; printf "\0"; cat "$HOME/.sbx/kit-opencode.json" 2>/dev/null || true' |
+  env LLM_URL="$LLM_URL" LLM_MODEL="$LLM_MODEL" LLM_CONTEXT="$LLM_CONTEXT" \
+    LLM_PLACEHOLDER="$LLM_PLACEHOLDER" BOX_HOME="$box_home" python3 -I "$WB/lib/opencode-config.py")
+printf '%s\n' "$config" | sbx exec -i "$NAME" -- sh -c 'cat > "$HOME/.sbx/shared/opencode.json"'
+
+# OpenCode keeps a background service; restart it to read the new config.
+sbx exec "$NAME" -- sh -c 'opencode service stop >/dev/null 2>&1 || true'
+
+# Fail here rather than inside OpenCode if the name, proxy or key is wrong.
+code=$(sbx exec "$NAME" -- curl -s -m 30 -o /dev/null -w '%{http_code}' \
+  -H "Authorization: Bearer $LLM_PLACEHOLDER" "$LLM_URL/models" || true)
+if [[ $code != 200 ]]; then
+  echo "opencode-sbx: $LLM_URL/models answered $code from the sandbox (expected 200)." >&2
+  echo "  401: the key wasn't swapped in (re-run init.sh --apply --inference, then: sbx stop $NAME)." >&2
+  echo "  403: the proxy refused this network. 000: not resolvable or reachable." >&2
+  exit 1
+fi
+
+if [[ -z $ATTACH && $# -eq 0 ]]; then
+  echo "opencode-sbx: $NAME is ready. Open it with: sbx run --name $NAME (or the sbx TUI)" >&2
+  exit 0
+fi
+echo "opencode-sbx: opening OpenCode in $NAME (stays attached until you exit)" >&2
+if [[ $# -gt 0 ]]; then exec sbx run --name "$NAME" -- "$@"; fi
+exec sbx run --name "$NAME"

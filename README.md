@@ -3,8 +3,11 @@
 Run Claude Code in [Docker Sandboxes](https://docs.docker.com/ai/sandboxes/) (`sbx`)
 with your own plugins, skills, settings, memory and MCP servers.
 
+Docs: [architecture](docs/architecture.md) · [bootstrap sequences](docs/bootstrap.md) · [gap analysis](docs/gap-analysis.md)
+
 - [Quick start](#quick-start)
 - [Commands](#commands)
+- [OpenCode on the local model](#opencode-on-the-local-model)
 - [What a sandbox gets](#what-a-sandbox-gets)
 - [Config sync](#config-sync)
 - [MCP servers](#mcp-servers)
@@ -37,6 +40,7 @@ sbx run --name my-project                    # open it (or use the sbx TUI)
 | `--apply` | `PATH` and the Docker MCP gateway |
 | `--apply --k8s` | Also read-only Kubernetes (asks before changing the cluster) |
 | `--apply --memory` | Also `claude-mem` (adds a token, restarts the worker) |
+| `--apply --inference` | Also the local model API key, for `opencode-sbx` |
 | `--apply --all` | Everything |
 
 Without `--apply` nothing changes. It's safe to re-run. Secrets aren't copied
@@ -69,6 +73,48 @@ claude-sbx -h
 - A sandbox's folders and MCP list are fixed when it's created. `sbx rm <name>`
   to change them.
 - A workspace can't contain this repo or your host config, or sit inside this repo.
+
+## OpenCode on the local model
+
+`opencode-sbx` runs OpenCode in a sandbox against the homelab's model API,
+`https://inference.lab.daemon.systems` (Qwen4 on Strata).
+
+```bash
+./init.sh --apply --inference        # once: store the API key in sbx
+opencode-sbx ~/code/my-project -a    # create, set up and open
+```
+
+```bash
+opencode-sbx -n <name>              # set up an existing sandbox again
+opencode-sbx <folder> -- <args>     # open, passing options to opencode
+opencode-sbx sync [--apply]         # reconcile config with the host
+```
+
+| Thing | Same as `claude-sbx`? |
+|---|---|
+| `CLAUDE.md`, skills, commands | Yes, synced from your Claude config, with approval to copy back |
+| Plugin skills and output styles | Copied in at each run; other plugin parts (hooks, agents, MCP) aren't |
+| Tools | Node 24, bun, Go, `gopls`, Python |
+| Permissions, MCP gateway | Yes |
+| Sessions | Kept in `opencode-sbx/data/<sandbox name>` |
+| Model | The local one only; the key is a placeholder that `sbx`'s proxy swaps |
+| Agents, status line, project memory, `claude-mem` | No |
+
+OpenCode sandboxes have their own config folder, `opencode-sbx/`
+(`SBX_OC_CONFIG_DIR`), apart from the Claude sandboxes'. It's agent-written, so
+treat it as untrusted.
+
+| In `opencode-sbx/` | What |
+|---|---|
+| `opencode.json`, `cli.json` | Settings; your edits are kept, except the model and permissions |
+| `skills/`, `commands/`, `CLAUDE.md` | Synced with your Claude config |
+| `agents/`, `plugins/` | OpenCode's own; never copied to the host |
+| `plugin-skills/`, `plugin-styles.md` | Rebuilt from your Claude plugins at each run |
+| `data/<sandbox name>/` | Sessions |
+
+- You need the home network or VPN.
+- The first reply after 15 idle minutes takes about 20 s while the model loads.
+- `SBX_LLM_HOST`, `SBX_LLM_MODEL` and `SBX_LLM_CONTEXT` point it elsewhere.
 
 ## What a sandbox gets
 
@@ -173,13 +219,18 @@ The sandbox protects the host's files. These reach beyond it:
 | Path | Purpose |
 |---|---|
 | `init.sh` | Machine setup |
-| `bin/claude-sbx` | Launcher |
+| `bin/claude-sbx` | Claude Code launcher |
+| `bin/opencode-sbx` | OpenCode launcher |
+| `lib/inference.sh` | The local model API's address and key handling |
+| `lib/opencode-config.py` | Builds OpenCode's config for the sandbox |
+| `lib/provision-opencode.sh` | Setup that runs inside an OpenCode sandbox |
+| `lib/plugin-bundle.py` | Plugin skills and output styles for OpenCode |
 | `lib/provision.sh` | Setup that runs inside the sandbox |
 | `lib/config.sh` | Where the config folders are |
 | `lib/sync.py` | Three-way config sync |
 | `lib/memory.sh` | `claude-mem` network rules |
 | `lib/k8s-readonly.yaml` | Read-only Kubernetes account |
-| `claude-sbx*/`, `.state/`, `config.sh` | Local only, ignored by git |
+| `claude-sbx*/`, `opencode-sbx*/`, `.state/`, `config.sh` | Local only, ignored by git |
 
 If this folder is file-synced between machines, use git on one at a time or
 exclude `.git` from the sync.

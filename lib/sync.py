@@ -15,6 +15,10 @@ KEYS = ["model", "modelSettings", "effortLevel", "extraKnownMarketplaces",
 SPLIT = {"enabledPlugins": None, "permissions": ("allow", "ask", "deny")}
 FORCED_OFF = ("voicemode", "claude-mem")
 SKIP = {".DS_Store", "__pycache__", "node_modules", ".sync"}
+PROG = os.environ.get("SBX_PROG", "claude-sbx")
+# opencode-sbx: only what OpenCode can read travels, and no Claude Code settings
+if PROG == "opencode-sbx":
+    TREES, KEYS, SPLIT = ["skills", "commands"], [], {}
 
 
 def safe(root, rel):
@@ -188,7 +192,7 @@ def ask(prompt, choices):
 
 
 def main():
-    ap = argparse.ArgumentParser(prog="claude-sbx sync")
+    ap = argparse.ArgumentParser(prog=PROG + " sync")
     ap.add_argument("--host", required=True)
     ap.add_argument("--shared", required=True)
     ap.add_argument("--state", required=True)
@@ -281,12 +285,12 @@ def main():
         s.save()
     if args.pull:
         if left:
-            print("claude-sbx: %d sandbox change(s) waiting: run `claude-sbx sync`" % left)
+            print("%s: %d sandbox change(s) waiting: run `%s sync`" % (PROG, left, PROG))
         return
     if not pending:
         print("In sync.")
     elif not args.apply:
-        print("\nDry run. `claude-sbx sync --apply` to apply.")
+        print("\nDry run. `%s sync --apply` to apply." % PROG)
     if plugins_changed:
         print("Plugin settings changed on the host: run `claude plugin install <name>` for anything new.")
     if os.path.isdir(s.backup):

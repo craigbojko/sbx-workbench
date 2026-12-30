@@ -33,8 +33,8 @@ resolve_config() {
   case "$HOST_CFG/" in "$SHARED"/*) echo "sbx: sandbox config can't contain the host config" >&2; return 1 ;; esac
   case "$WB/" in "$SHARED"/*) echo "sbx: sandbox config can't contain this repo" >&2; return 1 ;; esac
   case "$SHARED/" in
-    "$WB"/claude-sbx*) ;; # ignored by git
-    "$WB"/*) echo "sbx: inside this repo, the sandbox config must be named claude-sbx*" >&2; return 1 ;;
+    "$WB"/claude-sbx*|"$WB"/opencode-sbx*) ;; # ignored by git
+    "$WB"/*) echo "sbx: inside this repo, the sandbox config must be named claude-sbx* or opencode-sbx*" >&2; return 1 ;;
   esac
 }
 

@@ -1,6 +1,8 @@
 # The sandboxes' ~/.claude: transcripts, memory, plugins, credential placeholders.
 # Agent-written, so treat as untrusted and never commit.
 /claude-sbx*/
+# The same for OpenCode sandboxes, plus their session databases
+/opencode-sbx*/
 
 # Per-machine folder settings
 /config.sh
